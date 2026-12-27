@@ -25,7 +25,10 @@ module.exports = {
       'a:has(svg[aria-label*="New post" i])',
       'a:has(svg[aria-label*="Yeni Gönderi" i])',
       'a:has(svg[aria-label*="Create" i])',
-      'a:has(svg[aria-label*="Oluştur" i])'
+      'a:has(svg[aria-label*="Oluştur" i])',
+      // Newer builds label it just "Post" and open the create dialog directly.
+      'a[href="#"]:has(svg[aria-label="Post" i])',
+      'a[href="#"]:has(svg[aria-label="Gönderi" i])'
     ];
     let opened = false;
     for (const sel of newPostSelectors) {
@@ -54,10 +57,82 @@ module.exports = {
   },
 
   /**
+   * Click Share and wait until Instagram confirms the post. The proof is the
+   * response to the publish request, which carries the new media's shortcode.
+   * The page may repeat that request (e.g. after a network error), so a
+   * response without media is not a failure; the error dialog or a timeout is.
+   * @private
+   */
+  async _sharePost(shareBtn, timeout = 180000) {
+    let media = null;
+    const onResponse = async (res) => {
+      if (!/\/api\/v1\/media\/configure(_to_clips|_sidecar)?\//.test(res.url())) return;
+      const body = await res.json().catch(() => null);
+      if (body && body.media && body.media.code) media = body.media;
+    };
+    this.page.on("response", onResponse);
+    try {
+      await shareBtn.click({ force: true });
+      const deadline = Date.now() + timeout;
+      let failedSeen = 0;
+      let sharedSeen = 0;
+      while (Date.now() < deadline) {
+        if (media) return { shortcode: media.code };
+        // Ignore the composer itself: the caption may contain any of these phrases.
+        const text = await this.page.evaluate(() =>
+          Array.from(document.querySelectorAll('div[role="dialog"]'))
+            .filter(d => !d.querySelector('[role="textbox"]'))
+            .map(d => d.innerText).join("\n")
+        ).catch(() => "");
+        if (/could(n['’]t| not) be shared|something went wrong|paylaşılamadı|bir sorun oluştu|bir şeyler ters gitti/i.test(text) && ++failedSeen > 2) {
+          throw new Error("Instagram could not share the post");
+        }
+        // Confirmed on screen but the response was unreadable: succeed without a code.
+        if (/has been shared|paylaşıldı/i.test(text) && ++sharedSeen > 5) return { shortcode: null };
+        await delay(500);
+      }
+      throw new Error("No publish confirmation from Instagram; check the profile before retrying");
+    } finally {
+      this.page.off("response", onResponse);
+    }
+  },
+
+  /**
+   * Find a just-published post on the bot's own profile by exact caption and
+   * publish time. Best-effort: null when not found or `username` is not set.
+   * @private
+   */
+  async _findOwnPost(caption, since) {
+    if (!this.username) return null;
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { posts } = await this.getUserPosts(this.username, 6);
+        for (const { shortcode } of posts) {
+          const found = await this.page.evaluate(async (mid) => {
+            const r = await fetch(`/api/v1/media/${mid}/info/`, { headers: { "x-ig-app-id": "936619743392459" }, credentials: "include" });
+            if (!r.ok) return null;
+            const md = ((await r.json()).items || [])[0];
+            return md ? { caption: (md.caption && md.caption.text) || "", takenAt: md.taken_at * 1000 } : null;
+          }, this._shortcodeToMediaId(shortcode));
+          // One minute of slack for clock differences with Instagram.
+          if (found && found.caption.trim() === String(caption || "").trim() && found.takenAt > since - 60000) {
+            return shortcode;
+          }
+        }
+        await delay(3000);
+      }
+    } catch (_) { /* the post itself succeeded */ }
+    return null;
+  },
+
+  /**
    * Post a single photo / carousel / video
    * @param {string} caption
    * @param {object} options
    * @param {string[]} options.media - Local paths to image/video files
+   * @returns {Promise<{success:boolean,caption:string,shortcode:string|null,url:string|null,timestamp:string}>}
+   *   Resolves only once Instagram confirms the post; throws if it is rejected
+   *   or no confirmation arrives in time.
    */
   async post(caption, options = {}) {
     this._ensureReady();
@@ -88,7 +163,9 @@ module.exports = {
         'div[role="menuitem"]:has-text("Gönderi"), ' +
         'svg[aria-label="Post"], svg[aria-label="Gönderi"]'
       ).first();
-      if (await postSubmenu.count() > 0 && await postSubmenu.isVisible().catch(() => false)) {
+      // Skip when the dialog is already open: the selector would match the sidebar icon.
+      const dialogOpen = await this.page.locator('div[role="dialog"] input[type="file"]').count() > 0;
+      if (!dialogOpen && await postSubmenu.count() > 0 && await postSubmenu.isVisible().catch(() => false)) {
         await postSubmenu.click({ force: true }).catch(() => {});
         await delay(2000);
       }
@@ -144,8 +221,9 @@ module.exports = {
         return null;
       };
 
-      // 3a. Force 9:16 (portrait) crop — otherwise IG defaults videos to 1:1 and
-      // they post as a square POST, not a REEL. Dismiss the reels-info (OK) modal first.
+      // 3a. Pick the crop — IG defaults to 1:1. Videos need 9:16 to post as a REEL,
+      // photos keep their original ratio. Dismiss the reels-info (OK) modal first.
+      const isVideo = /\.(mp4|mov|m4v|webm|avi|mkv)$/i.test(mediaPaths[0]);
       const okModal = await findDialogBtn([/^OK$/i, /^Tamam$/i], 1);
       if (okModal) { await okModal.click({ force: true }).catch(() => {}); await delay(1200); }
       try {
@@ -157,7 +235,10 @@ module.exports = {
           await cropSelect.click({ force: true });
           await delay(1200);
           const ratio = this.page.locator(
-            'div[role="dialog"] div[role="button"]:has(span:text-is("9:16"))',
+            isVideo
+              ? 'div[role="dialog"] div[role="button"]:has(span:text-is("9:16"))'
+              : 'div[role="dialog"] div[role="button"]:has(span:text-is("Original")), ' +
+                'div[role="dialog"] div[role="button"]:has(span:text-is("Orijinal"))',
           ).first();
           if (await ratio.count() > 0) {
             await ratio.click({ force: true });
@@ -203,23 +284,8 @@ module.exports = {
       // 6. Click "Share" / "Paylaş"
       const shareBtn = await findDialogBtn([/^Share$/i, /^Paylaş$/i]);
       if (!shareBtn) throw new Error("Could not find 'Share' / 'Paylaş' button in the post creation dialog");
-      await shareBtn.click({ force: true });
-
-      // Wait for completion dialog or upload process (usually takes 5-10 seconds)
-      try {
-        const successDialogSelector =
-          'span:has-text("Your post has been shared"), ' +
-          'span:has-text("Gönderin paylaşıldı"), ' +
-          'h2:has-text("shared"), h2:has-text("paylaşıldı"), ' +
-          'div[role="dialog"] img[alt*="animation" i], ' + // success animation
-          'div[role="dialog"]:has-text("Post shared"), ' +
-          'div[role="dialog"]:has-text("Gönderi paylaşıldı")';
-        await this.page.waitForSelector(successDialogSelector, { timeout: 35000 });
-      } catch (e) {
-        console.warn("⚠️ Success text not matched immediately, waiting for safe publish window...");
-        await delay(12000);
-      }
-      await delay(2000);
+      const sharedAt = Date.now();
+      const published = await this._sharePost(shareBtn);
 
       // Close create dialog if still open
       const closeBtn = await this.page.locator('svg[aria-label*="Close" i], svg[aria-label*="Kapat" i]').first();
@@ -227,9 +293,13 @@ module.exports = {
         await closeBtn.locator('xpath=..').click({ force: true });
       }
 
+      // Reels can be confirmed on screen without their code: look it up.
+      const shortcode = published.shortcode || await this._findOwnPost(caption, sharedAt);
       const result = {
         success: true,
         caption,
+        shortcode,
+        url: shortcode ? `https://www.instagram.com/p/${shortcode}/` : null,
         timestamp: new Date().toISOString()
       };
 

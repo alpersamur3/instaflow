@@ -367,59 +367,103 @@ module.exports = {
   },
 
   /**
+   * Open a post/reel page and read its own media data. Shared by getPostStats
+   * and getReelStats.
+   * @param {string} url - Full post/reel URL
+   */
+  async _readPostPage(url) {
+    const codeMatch = url.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/);
+    const shortcode = codeMatch ? codeMatch[1] : null;
+
+    await this.page.goto(url, { waitUntil: "domcontentloaded" });
+    await delay(3500);
+
+    const data = await this.page.evaluate((code) => {
+      // 1) Media object embedded in the page's JSON: exact values. Matched by
+      // shortcode so related posts and comments are never picked up.
+      const find = (node) => {
+        if (!node || typeof node !== "object") return null;
+        if (node.code === code && ("like_count" in node || "comment_count" in node)) return node;
+        for (const key of Object.keys(node)) {
+          const hit = find(node[key]);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      let media = null;
+      if (code) {
+        for (const el of document.querySelectorAll('script[type="application/json"]')) {
+          if (!el.textContent.includes(code)) continue;
+          try { media = find(JSON.parse(el.textContent)); } catch (_) { /* not JSON */ }
+          if (media) break;
+        }
+      }
+
+      const meta = document.querySelector('meta[property="og:description"], meta[name="description"]');
+      const ogImage = document.querySelector('meta[property="og:image"]');
+      const timeEl = document.querySelector("time[datetime]");
+      const video = document.querySelector("video");
+      const cover = media && media.image_versions2 && media.image_versions2.candidates;
+      const videos = media && media.video_versions;
+      return {
+        media: media && {
+          author: media.user ? media.user.username : null,
+          caption: media.caption ? media.caption.text : null,
+          likes: media.like_count,
+          likesHidden: !!media.like_and_view_counts_disabled,
+          comments: media.comment_count,
+          takenAt: media.taken_at
+        },
+        description: meta ? meta.getAttribute("content") : "",
+        thumbnail: (cover && cover[0] && cover[0].url)
+          || (ogImage && ogImage.getAttribute("content"))
+          || (video && video.getAttribute("poster")) || null,
+        videoSrc: (videos && videos[0] && videos[0].url)
+          || (video && video.getAttribute("src")) || null,
+        time: timeEl ? timeEl.getAttribute("datetime") : null
+      };
+    }, shortcode);
+
+    // 2) Fallback: og:description, whose counts are rounded —
+    // '77K likes, 796 comments - user on August 5, 2026: "caption". '
+    // Visible page text is not used: its "N likes" lines belong to comments.
+    const media = data.media || {};
+    const desc = data.description || "";
+    const likes = desc.match(/^([\d.,]+\s*[kmb]?)\s*likes?\b/i);
+    const comments = desc.match(/([\d.,]+\s*[kmb]?)\s*comments?\s+-\s/i);
+    const byline = desc.match(/\s-\s([\w.]+) on [^:"]+(?::\s*"([\s\S]*)"\.?\s*$)?/);
+
+    return {
+      shortcode,
+      author: media.author ?? (byline ? byline[1] : null),
+      caption: media.caption ?? (byline ? byline[2] ?? null : null),
+      // null when the author hides the like count
+      likes: media.likesHidden ? null : media.likes ?? (likes ? this._parseCount(likes[1]) : null),
+      comments: media.comments ?? (comments ? this._parseCount(comments[1]) : null),
+      publishedAt: media.takenAt ? new Date(media.takenAt * 1000).toISOString() : data.time,
+      thumbnail: data.thumbnail,
+      videoSrc: data.videoSrc
+    };
+  },
+
+  /**
    * Get likes/comments counters and basic metadata for a post.
    * @param {string} postUrl - Full URL or shortcode
    */
   async getPostStats(postUrl) {
     this._ensureReady();
     const url = postUrl.startsWith("http") ? postUrl : `https://www.instagram.com/p/${postUrl}/`;
+    const post = await this._readPostPage(url);
 
-    try {
-      await this.page.goto(url, { waitUntil: "domcontentloaded" });
-      await delay(3500);
-
-      const data = await this.page.evaluate(() => {
-        const out = {};
-        const article = document.querySelector("article") || document.body;
-        const text = article.innerText || "";
-
-        // Likes line: "X likes" / "Beğenen: X" / "X kişi beğendi" / "X beğeni"
-        const likeMatch = text.match(/([\d.,]+\s*[kmKMbB]?)\s*(likes|beğeni|beğendi|like)/i)
-                       || text.match(/(likes|beğen[a-zçğıöşü]*)[\s:]+([\d.,]+\s*[kmKMbB]?)/i);
-        out._likesRaw = likeMatch ? (likeMatch[1] && /\d/.test(likeMatch[1]) ? likeMatch[1] : likeMatch[2]) : null;
-
-        // Time
-        const timeEl = article.querySelector("time");
-        out._time = timeEl ? (timeEl.getAttribute("datetime") || timeEl.innerText) : null;
-
-        // Caption (first comment-row by author)
-        const captionEl = article.querySelector('h1, h2, div[data-testid="post-comment-root"] span');
-        out._caption = captionEl ? captionEl.innerText : null;
-
-        // Author username from header anchor
-        const authorEl = article.querySelector('header a[href^="/"]');
-        out._author = authorEl ? authorEl.getAttribute("href").replace(/\//g, "") : null;
-
-        // Comments count: "View all X comments" / "X yorumun tümünü gör"
-        const cMatch = text.match(/View all\s*([\d.,]+\s*[kmKMbB]?)\s*comments/i)
-                    || text.match(/([\d.,]+\s*[kmKMbB]?)\s*yorum/i);
-        out._commentsRaw = cMatch ? cMatch[1] : null;
-
-        return out;
-      });
-
-      return {
-        postUrl: url,
-        author: data._author,
-        caption: data._caption,
-        likes: this._parseCount(data._likesRaw),
-        comments: this._parseCount(data._commentsRaw),
-        publishedAt: data._time,
-        timestamp: new Date().toISOString()
-      };
-    } catch (err) {
-      throw err;
-    }
+    return {
+      postUrl: url,
+      author: post.author,
+      caption: post.caption,
+      likes: post.likes,
+      comments: post.comments,
+      publishedAt: post.publishedAt,
+      timestamp: new Date().toISOString()
+    };
   },
 
   /**
@@ -433,57 +477,33 @@ module.exports = {
     const url = postUrl.startsWith("http")
       ? postUrl
       : `https://www.instagram.com/reel/${postUrl}/`;
+    const post = await this._readPostPage(url);
 
-    await this.page.goto(url, { waitUntil: "domcontentloaded" });
-    await delay(3500);
-
-    const data = await this.page.evaluate(() => {
-      const out = {};
-      const meta = (p) => {
-        const el = document.querySelector(`meta[property="${p}"]`);
-        return el ? el.getAttribute("content") : null;
-      };
-      out._ogImage = meta("og:image");
-      out._ogDesc = meta("og:description");
-
-      const video = document.querySelector("video");
-      const source = video ? video.querySelector("source") : null;
-      out._videoSrc = video ? (video.getAttribute("src") || (source && source.src) || null) : null;
-      out._poster = video ? video.getAttribute("poster") : null;
-
-      const article = document.querySelector("article") || document.body;
-      const text = article.innerText || "";
-
-      const playMatch = text.match(/([\d.,]+\s*[kmKMbB]?)\s*(views|plays|izlenme|g[öo]r[üu]nt[üu]lenme|g[öo]sterim|oynat)/i);
-      out._playsRaw = playMatch ? playMatch[1] : null;
-
-      const likeMatch = text.match(/([\d.,]+\s*[kmKMbB]?)\s*(likes|be[ğg]eni|be[ğg]endi|like)/i);
-      out._likesRaw = likeMatch ? likeMatch[1] : null;
-
-      const cMatch = text.match(/View all\s*([\d.,]+\s*[kmKMbB]?)\s*comments/i)
-                  || text.match(/([\d.,]+\s*[kmKMbB]?)\s*yorum/i);
-      out._commentsRaw = cMatch ? cMatch[1] : null;
-
-      const timeEl = article.querySelector("time");
-      out._time = timeEl ? (timeEl.getAttribute("datetime") || timeEl.innerText) : null;
-
-      const authorEl = article.querySelector('header a[href^="/"]')
-                    || document.querySelector('a[href^="/"][role="link"]');
-      out._author = authorEl ? authorEl.getAttribute("href").replace(/\//g, "") : null;
-
-      return out;
-    });
+    // The page data has no play count; the media info API (also used by
+    // analyzeReel) does. Best-effort: plays stays null if it is unavailable.
+    const mediaId = post.shortcode ? this._shortcodeToMediaId(post.shortcode) : null;
+    const plays = mediaId && await this.page.evaluate(async (mid) => {
+      try {
+        const r = await fetch(`/api/v1/media/${mid}/info/`, { headers: { "x-ig-app-id": "936619743392459" }, credentials: "include" });
+        if (!r.ok) return null;
+        const j = await r.json();
+        const md = j.items && j.items[0];
+        return md ? md.play_count || md.ig_play_count || md.view_count || null : null;
+      } catch (_) {
+        return null;
+      }
+    }, mediaId);
 
     return {
       postUrl: url,
-      author: data._author,
-      caption: data._ogDesc,
-      thumbnail: data._ogImage || data._poster,
-      videoSrc: data._videoSrc,
-      plays: this._parseCount(data._playsRaw),
-      likes: this._parseCount(data._likesRaw),
-      comments: this._parseCount(data._commentsRaw),
-      publishedAt: data._time,
+      author: post.author,
+      caption: post.caption,
+      thumbnail: post.thumbnail,
+      videoSrc: post.videoSrc,
+      plays: plays || null,
+      likes: post.likes,
+      comments: post.comments,
+      publishedAt: post.publishedAt,
       timestamp: new Date().toISOString(),
     };
   },
@@ -1071,7 +1091,9 @@ module.exports = {
       while (hrefs.size < count && noNew < 4) {
         const current = await this.page.evaluate(() => {
           return Array.from(document.querySelectorAll('a[href^="/p/"], a[href^="/reel/"], a[href^="/reels/"]'))
-            .map(a => a.getAttribute("href"));
+            .map(a => a.getAttribute("href"))
+            // Skip the sidebar's bare /reels/ link: keep only links with a shortcode.
+            .filter(h => /^\/(p|reel|reels)\/[A-Za-z0-9_-]{5,}\/?(\?.*)?$/.test(h));
         });
         const before = hrefs.size;
         current.forEach(h => h && hrefs.add(h));
